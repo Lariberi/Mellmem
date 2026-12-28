@@ -1,0 +1,41 @@
+name: Publish APK release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-apk.yml']
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: 'Successful Build test APK run ID'
+        required: true
+        default: '52319194377'
+      release_tag:
+        description: 'New release tag (must not already exist)'
+        required: true
+        default: 'v0.1.0'
+      apk_sha256:
+        description: 'Expected SHA-256 of the APK'
+        required: true
+        default: 'f9f95d33f0f4e33d18d4edd92e88ca5f289612ae9cc841f0e8a44e972fadebad'
+permissions:
+  actions: read
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: ${{ inputs.build_run || '52319194377' }}
+      RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.0' }}
+      APK_SHA256: ${{ inputs.apk_sha256 || 'f9f95d33f0f4e33d18d4edd92e88ca5f289612ae9cc841f0e8a44e972fadebad' }}
+    steps:
+      - name: Download verified APK and publish it
+        run: |
+          set -euo pipefail
+          test "$(gh run view "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion')" = success
+          source_sha="$(gh run view "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --json headSha --jq '.headSha')"
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name MellMemes-APK --dir release
+          printf '%s  %s\n' "$APK_SHA256" release/MellMemes-debug.apk | sha256sum --check
+          gh release create "$RELEASE_TAG" release/MellMemes-debug.apk --repo "$GITHUB_REPOSITORY" --target "$source_sha" --title "Mell Memes $RELEASE_TAG" --notes "Android 8.1+. Signed debug APK. No bundled video content. Built and verified in GitHub Actions run $BUILD_RUN." --latest
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,assets --jq '{url: .url, assets: [.assets[] | {name, size, url}]}'
