@@ -63,9 +63,9 @@ public class MainActivity extends Activity {
     TextView label(String t,int size,int color){
         TextView v=new TextView(this);v.setText(t);v.setTextSize(size);v.setTextColor(color);v.setGravity(Gravity.CENTER_VERTICAL);return v;
     }
-    TextView bold(String t,int size,int color){TextView v=label(t,size,color);v.setTypeface(android.graphics.Typeface.DEFAULT,1);return v;}
-    LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(1);return l;}
-    LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(0);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
+    TextView bold(String t,int size,int color){TextView v=label(t,size,color);v.setTypeface(android.graphics.Typeface.DEFAULT,Typeface.BOLD);return v;}
+    LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+    LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
     TextView button(String t,boolean primary,Runnable action){
         TextView v=bold(t,14,primary?BG:WHITE);v.setGravity(Gravity.CENTER);v.setPadding(dp(13),dp(10),dp(13),dp(10));v.setMinHeight(dp(44));v.setBackground(bg(primary?ACCENT:PANEL,13));
         v.setOnClickListener(w->action.run());return v;
@@ -182,12 +182,12 @@ public class MainActivity extends Activity {
     String displayName(Uri u){try(Cursor c=getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()){String n=c.getString(0);if(n!=null)return clean(n.replaceFirst("(?i)\\.mp4$",""),150,"Видео");}}catch(Exception ignored){}return "Видео";}
     EditText field(String hint){EditText e=new EditText(this);e.setSingleLine(true);e.setTextSize(15);e.setHint(hint);return e;}
     LinearLayout form(){LinearLayout l=column();l.setPadding(dp(20),dp(8),dp(20),0);return l;}
-    void addUrl(){LinearLayout f=form();EditText t=field("Название реплики"),u=field("https://…/video.mp4");u.setInputType(17);f.addView(t);f.addView(u);
+    void addUrl(){LinearLayout f=form();EditText t=field("Название реплики"),u=field("https://…/video.mp4");u.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);f.addView(t);f.addView(u);
         new AlertDialog.Builder(this).setTitle("Прямая ссылка на MP4").setView(f).setMessage("Используйте только видео, которое вам разрешено скачивать.").setPositiveButton("Добавить",(d,w)->{
             String url=u.getText().toString().trim();if(!https(url)){toast("Нужна прямая HTTPS-ссылка");return;}for(Clip c:clips)if(c.url.equals(url)){toast("Видео уже в каталоге");return;}
             Clip c=Clip.create(clean(t.getText().toString(),150,"Видео"),suggestedFolder(),url);clips.add(c);save();refresh();openClip(c);
         }).setNegativeButton("Отмена",null).show();}
-    void catalogUrl(){EditText url=field("https://…/catalog.json");url.setInputType(17);LinearLayout l=form();l.addView(url);
+    void catalogUrl(){EditText url=field("https://…/catalog.json");url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);LinearLayout l=form();l.addView(url);
         new AlertDialog.Builder(this).setTitle("Каталог из облака").setView(l).setMessage("JSON со списком названий, папок и прямых HTTPS-ссылок на MP4.").setPositiveButton("Импорт",(d,w)->{
             String u=url.getText().toString().trim();if(!https(u)){toast("Нужна HTTPS-ссылка");return;}
             runTask("Загрузка каталога",()->{HttpURLConnection conn=connect(u);try(InputStream in=conn.getInputStream()){return parseCatalog(read(in,MAX_CATALOG));}finally{conn.disconnect();}},this::mergeCatalog);

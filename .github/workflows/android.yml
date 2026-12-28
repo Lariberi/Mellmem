@@ -21,8 +21,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - run: gradle --no-daemon :app:assembleDebug :app:lintDebug
-      - run: cp app/build/outputs/apk/debug/app-debug.apk MellMemes-debug.apk
+      - name: Assemble and lint APK
+        run: |
+          gradle --no-daemon :app:assembleDebug :app:lintDebug || {
+            find app/build -name "lint-results-debug.txt" -print -exec cat {} \;
+            exit 1
+          }
+      - name: Verify and prepare signed APK
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk MellMemes-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose MellMemes-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging MellMemes-debug.apk | head -10
       - uses: actions/upload-artifact@v4
         with:
           name: MellMemes-APK
