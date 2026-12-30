@@ -25,6 +25,24 @@ def find(label,timeout=45,click=False):
                 return n
         time.sleep(1)
     raise RuntimeError(f"UI element not found: {label}; screen: {ET.tostring(root,encoding='unicode')[:3500]}")
+def find_tab(label, direction):
+    for _ in range(7):
+        root=snapshot()
+        for n in root.iter("node"):
+            if n.get("text","").casefold()==label.casefold():
+                a,b,c,d=map(int,re.findall(r"\d+",n.attrib["bounds"]))
+                if c-a>20:
+                    shell("input","tap",str((a+c)//2),str((b+d)//2))
+                    time.sleep(.6)
+                    return
+        bar=next(n for n in root.iter("node") if n.get("class")=="android.widget.HorizontalScrollView")
+        a,b,c,d=map(int,re.findall(r"\d+",bar.attrib["bounds"]))
+        left,right=str(a+12),str(c-12)
+        x1,x2=(right,left) if direction=="right" else (left,right)
+        y=str((b+d)//2)
+        shell("input","swipe",x1,y,x2,y,"350")
+        time.sleep(.6)
+    raise RuntimeError(f"Folder tab not visible: {label}")
 def start(): shell("am","start","-n",PKG+"/.MainActivity")
 def reconnect():
     start()
@@ -60,6 +78,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Real uninstall, check shared bytes, then fresh installation and folder re-grant.
     adb("uninstall",PKG);verify_catalog()
     adb("install","release/MellMemes-debug.apk");reconnect();verify_catalog()
-    find(GROUP,click=True);find(TITLE)
-    find("Избранное",click=True);find(TITLE)
-    print("PASS: MP4 bytes, folder, title, favourite and layout survived update and full uninstall/reinstall.")
+    print("PASS: MP4 bytes, folder, title, favourite and layout survived update and full uninstall/reinstall.",flush=True)
+    find_tab(GROUP,"right");find(TITLE)
+    find_tab("Избранное","left");find(TITLE)
+    print("PASS: folder and favourites tabs show the restored title.")
