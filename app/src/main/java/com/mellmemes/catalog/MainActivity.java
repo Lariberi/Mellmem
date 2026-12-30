@@ -62,7 +62,7 @@ public class MainActivity extends Activity {
     void chooseVault(){
         if(vault!=null){toast("Постоянная папка уже подключена");return;}
         new AlertDialog.Builder(this).setTitle("Папка коллекции").setMessage("Создайте или выберите обычную папку MellMemes во внутренней памяти телефона (например, Documents/MellMemes). Не выбирайте папку Android/data. После удаления приложения файлы и каталог останутся. При переустановке выберите ту же папку.")
-            .setPositiveButton("Выбрать папку",(d,w)->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);try{startActivityForResult(i,PICK_VAULT);}catch(Exception e){toast("Не удалось открыть выбор папки");}})
+            .setPositiveButton("Выбрать папку",(d,w)->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);i.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments%2FMellMemes"));i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);try{startActivityForResult(i,PICK_VAULT);}catch(Exception e){toast("Не удалось открыть выбор папки");}})
             .setNegativeButton("Позже",null).show();
     }
     void restoreVault(Uri uri){
@@ -256,7 +256,7 @@ public class MainActivity extends Activity {
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||!ready())return;
         if(request==PICK_VAULT&&data.getData()!=null){
-            Uri uri=data.getData();try{getContentResolver().takePersistableUriPermission(uri,data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));restoreVault(uri);}catch(Exception e){toast("Не удалось получить доступ к папке");}return;
+            Uri uri=data.getData();try{getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);restoreVault(uri);}catch(Exception e){toast("Не удалось получить доступ к папке");}return;
         }
         if(request==PICK_CATALOG&&data.getData()!=null){Uri u=data.getData();runTask("Импорт каталога",()->{try(InputStream in=getContentResolver().openInputStream(u)){return parseCatalog(read(in,MAX_CATALOG));}},this::mergeCatalog);return;}
         if(request==PICK_VIDEO){ArrayList<Uri> uris=new ArrayList<>();if(data.getClipData()!=null)for(int i=0;i<data.getClipData().getItemCount();i++)uris.add(data.getClipData().getItemAt(i).getUri());else if(data.getData()!=null)uris.add(data.getData());
