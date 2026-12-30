@@ -50,6 +50,7 @@ public class MainActivity extends Activity {
     volatile boolean cancelled;
     String importFolder=NONE;
     Vault vault;
+    VideoEditor editor;
     long revision=0;
     int displayMode=0;
     static final String[] DISPLAY_MODES={"Обычный список","Крупные обложки","Акцент на названии","Компактный список"};
@@ -125,6 +126,7 @@ public class MainActivity extends Activity {
         rebuildHashes();
         File[] tmp=directory.listFiles((d,n)->n.endsWith(".part"));
         if(tmp!=null) for(File f:tmp) f.delete();
+        File[] edits=getCacheDir().listFiles((d,n)->n.startsWith("mell-edit-")&&n.endsWith(".mp4"));if(edits!=null)for(File f:edits)f.delete();
         build(); refresh();if(vault==null)new Handler(Looper.getMainLooper()).post(this::chooseVault);
     }
     int dp(float x){return Math.round(x*getResources().getDisplayMetrics().density);}
@@ -322,9 +324,10 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Скачать "+pending.size()+" видео?").setMessage("Видео будут храниться только на телефоне. Подтвердите право скачивать все выбранные ролики. Рекомендуется Wi-Fi.").setPositiveButton("Скачать",(d,w)->runTask("Скачивание коллекции",()->{
             int ok=0,bad=0;for(Clip c:pending){if(cancelled)break;try{fetch(c);ok++;}catch(Exception e){bad++;}showProgress(ok+bad,pending.size());}return new int[]{ok,bad};},r->{refresh();toast("Загружено: "+r[0]+"; не удалось: "+r[1]+(cancelled?" (отменено)":""));})).setNegativeButton("Отмена",null).show();}
     void openClip(Clip c){if(!ready())return;if(downloaded(c)){play(c);return;}if(https(c.url)){new AlertDialog.Builder(this).setTitle(c.title).setMessage("Видео ещё не скачано. После загрузки его можно смотреть офлайн.").setPositiveButton("Скачать",(d,w)->downloadOne(c)).setNeutralButton("Управление",(d,w)->manage(c)).setNegativeButton("Отмена",null).show();}else manage(c);}
+    void edit(Clip c){if(!ready()||!downloaded(c)||!storageReady())return;editor=new VideoEditor(this,c);editor.open();}
     void play(Clip c){if(!downloaded(c)){toast("Видео не найдено");return;}
         Dialog dlg=new Dialog(this);LinearLayout root=column();root.setBackgroundColor(BG);root.setPadding(dp(12),dp(10),dp(12),dp(14));
-        LinearLayout top=row();TextView title=bold(c.title,18,WHITE);top.addView(title,new LinearLayout.LayoutParams(0,-2,1));top.addView(button("✕",false,dlg::dismiss));root.addView(top);gap(root,12);
+        LinearLayout top=row();TextView title=bold(c.title,18,WHITE);top.addView(title,new LinearLayout.LayoutParams(0,-2,1));top.addView(button("Редактор",false,()->{dlg.dismiss();edit(c);}));top.addView(button("✕",false,dlg::dismiss));root.addView(top);gap(root,12);
         VideoView video=new VideoView(this);FrameLayout frame=new FrameLayout(this);frame.setBackgroundColor(0xff000000);frame.addView(video,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));root.addView(frame,new LinearLayout.LayoutParams(-1,0,1));
         MediaController controls=new MediaController(this);controls.setAnchorView(video);video.setMediaController(controls);video.setVideoURI(videoUri(c));
         video.setOnPreparedListener(mp->{video.start();});video.setOnErrorListener((mp,what,extra)->{toast("Не удалось воспроизвести файл");return true;});
@@ -332,11 +335,12 @@ public class MainActivity extends Activity {
         dlg.setContentView(root);dlg.setOnDismissListener(x->video.stopPlayback());dlg.show();if(dlg.getWindow()!=null){dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dlg.getWindow().setLayout(-1,Math.min(getResources().getDisplayMetrics().heightPixels-dp(60),dp(570)));}
     }
     void share(Clip c){Uri uri=vault!=null&&vault.get(videoName(c))!=null?videoUri(c):Uri.parse("content://com.mellmemes.catalog.clips/"+c.id+".mp4");Intent i=new Intent(Intent.ACTION_SEND).setType("video/mp4").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);i.setClipData(ClipData.newRawUri("Видео",uri));try{startActivity(Intent.createChooser(i,"Поделиться мемом"));}catch(Exception ex){toast("Поделиться не удалось");}}
-    void manage(Clip c){if(!ready()||!storageReady())return;ArrayList<String> opts=new ArrayList<>(Arrays.asList("Переместить в папку","Переименовать",c.favorite?"Убрать из избранного":"В избранное"));if(downloaded(c)&&https(c.url))opts.add("Удалить офлайн-копию");opts.add("Удалить из каталога");
+    void manage(Clip c){if(!ready()||!storageReady())return;ArrayList<String> opts=new ArrayList<>(Arrays.asList("Переместить в папку","Переименовать",c.favorite?"Убрать из избранного":"В избранное"));if(downloaded(c))opts.add("Редактировать видео");if(downloaded(c)&&https(c.url))opts.add("Удалить офлайн-копию");opts.add("Удалить из каталога");
         new AlertDialog.Builder(this).setTitle(c.title).setItems(opts.toArray(new String[0]),(d,n)->{String a=opts.get(n);
             if(n==0){String[] f=folders.toArray(new String[0]);new AlertDialog.Builder(this).setTitle("Выберите папку").setItems(f,(dd,i)->{c.folder=f[i];save();refresh();}).setNegativeButton("Отмена",null).show();}
             else if(n==1){EditText e=field("Название");e.setText(c.title);new AlertDialog.Builder(this).setTitle("Переименовать").setView(e).setPositiveButton("Сохранить",(dd,w)->{c.title=clean(e.getText().toString(),150,c.title);save();refresh();}).setNegativeButton("Отмена",null).show();}
             else if(n==2){c.favorite=!c.favorite;save();refresh();}
+            else if(a.equals("Редактировать видео"))edit(c);
             else {boolean only=a.equals("Удалить офлайн-копию");new AlertDialog.Builder(this).setTitle(a+"?").setMessage(only?"Ссылку можно будет скачать повторно.":"Сохранённая копия видео будет удалена.").setPositiveButton("Удалить",(dd,w)->{File p=file(c);try{if(vault!=null&&!vault.remove(videoName(c)))throw new IOException("Ошибка удаления");if(p.exists()&&!p.delete())throw new IOException("Ошибка удаления");}catch(Exception e){toast("Ошибка удаления");return;}knownHashes.remove(c.sha256,c.id);c.sha256="";images.remove(c.id);thumbnailFailed.remove(c.id);if(!only)clips.remove(c);save();refresh();}).setNegativeButton("Отмена",null).show();}
         }).show();
     }
@@ -371,5 +375,5 @@ public class MainActivity extends Activity {
             line.setOnClickListener(v->openClip(c));line.setOnLongClickListener(v->{manage(c);return true;});LinearLayout wrap=column();wrap.setPadding(0,0,0,dp(8));wrap.addView(line,new LinearLayout.LayoutParams(-1,-2));return wrap;
         }
     }
-    @Override protected void onDestroy(){destroyed=true;cancelled=true;worker.shutdownNow();thumbs.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){destroyed=true;cancelled=true;if(editor!=null)editor.destroy();worker.shutdownNow();thumbs.shutdownNow();super.onDestroy();}
 }

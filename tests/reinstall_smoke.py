@@ -62,7 +62,7 @@ def verify_catalog():
 with tempfile.TemporaryDirectory() as tmp:
     tmp=pathlib.Path(tmp)
     video=tmp/(CLIP_ID+".mp4")
-    cmd("ffmpeg","-v","error","-f","lavfi","-i","color=c=green:s=160x90:r=15:d=1","-f","lavfi","-i","anullsrc=r=44100:cl=mono","-t","1","-c:v","libx264","-c:a","aac","-shortest",str(video))
+    cmd("ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=320x240:r=30:d=4","-f","lavfi","-i","anullsrc=r=44100:cl=mono","-t","4","-c:v","libx264","-c:a","aac","-shortest",str(video))
     sha=hashlib.sha256(video.read_bytes()).hexdigest()
     index=tmp/"catalog-a.json"
     index.write_text(json.dumps({"revision":2,"displayMode":0,"folders":["Без папки",GROUP],"clips":[{"id":CLIP_ID,"title":TITLE,"folder":GROUP,"url":"","favorite":True,"sha256":sha}]},ensure_ascii=False),encoding="utf-8")
@@ -82,3 +82,46 @@ with tempfile.TemporaryDirectory() as tmp:
     find_tab(GROUP,"right");find(TITLE)
     find_tab("Избранное","left");find(TITLE)
     print("PASS: folder and favourites tabs show the restored title.")
+
+    # Export an actual split and trim from the editor, then inspect output MP4 tracks.
+    shell("wm","size","480x960");time.sleep(2)
+    find_tab("Все","left");find(TITLE,click=True);find("Редактор",click=True)
+    def seek_fraction(fraction):
+        for _ in range(20):
+            n=find("Позиция разреза")
+            if n.get("enabled")=="true":
+                x1,y1,x2,y2=map(int,re.findall(r"\d+",n.attrib["bounds"]))
+                x=round(x1+16+(x2-x1-32)*fraction)
+                shell("input","tap",str(x),str((y1+y2)//2));time.sleep(.8);return
+            time.sleep(.5)
+        raise RuntimeError("Editor did not prepare")
+    def current_catalog():
+        slots=[]
+        for file in ("catalog-a.json","catalog-b.json"):
+            try:slots.append(json.loads(shell("cat",FOLDER+"/"+file)))
+            except (subprocess.CalledProcessError,json.JSONDecodeError):pass
+        return max(slots,key=lambda x:x["revision"])
+    def check_export(suffixes):
+        deadline=time.monotonic()+120
+        while time.monotonic()<deadline:
+            data=current_catalog()
+            records=[next((x for x in data["clips"] if x["title"]==TITLE+suffix),None) for suffix in suffixes]
+            if all(records):break
+            time.sleep(2)
+        else:raise RuntimeError("Edited clips were not saved")
+        for record in records:
+            assert record["folder"]==GROUP
+            output=tmp/(record["id"]+".mp4")
+            adb("pull",FOLDER+"/"+output.name,str(output))
+            probe=json.loads(cmd("ffprobe","-v","error","-show_streams","-show_format","-of","json",str(output)))
+            assert {"video","audio"}.issubset({stream["codec_type"] for stream in probe["streams"]})
+            seconds=float(probe["format"]["duration"])
+            assert 1.4<=seconds<=2.6,seconds
+        assert shell("sha256sum",FOLDER+"/"+CLIP_ID+".mp4").split()[0]==sha
+    seek_fraction(.5);find("Разделить в позиции",click=True);check_export([" — часть 1"," — часть 2"])
+    print("PASS: split exported two playable audio/video parts, original unchanged.",flush=True)
+    find(TITLE,click=True);find("Редактор",click=True)
+    seek_fraction(.25);find("Начало = позиция",click=True)
+    seek_fraction(.75);find("Конец = позиция",click=True)
+    find("Сохранить фрагмент",click=True);check_export([" — фрагмент"])
+    print("PASS: trim exported a playable audio/video fragment, original unchanged.",flush=True)

@@ -74,7 +74,7 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release already exists; not overwriting signed APK."
           else
-            gh release create "$TAG" release/MellMemes-debug.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Mell Memes $TAG" --notes "Android 8.1+. Four catalog views, persistent collection folder. After reinstall choose the same folder. Signed test APK; no included videos." --latest
+            gh release create "$TAG" release/MellMemes-debug.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Mell Memes $TAG" --notes "Android 8.1+. Built-in video editor: trim or split video locally. Four catalog views, persistent collection folder. After reinstall choose the same folder. Signed test APK; no included videos." --latest
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets --jq '{url: .url, assets: [.assets[] | {name, size, url}]}'
   reinstall-smoke:
