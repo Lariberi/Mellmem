@@ -10,8 +10,20 @@ def cmd(*args):
 def adb(*args): return cmd("adb",*args)
 def shell(*args): return adb("shell",*args)
 def snapshot():
-    shell("uiautomator","dump","/sdcard/mell-test-ui.xml")
-    return ET.fromstring(adb("exec-out","cat","/sdcard/mell-test-ui.xml"))
+    last=""
+    for _ in range(6):
+        try:
+            shell("uiautomator","dump","/sdcard/mell-test-ui.xml")
+            raw=adb("exec-out","cat","/sdcard/mell-test-ui.xml")
+            start=raw.find("<hierarchy")
+            finish=raw.rfind("</hierarchy>")
+            if start>=0 and finish>=start:
+                return ET.fromstring(raw[start:finish+len("</hierarchy>")])
+            last=raw[:300]
+        except (ET.ParseError,subprocess.CalledProcessError) as e:
+            last=str(e)
+        time.sleep(1)
+    raise RuntimeError("Could not read stable UI hierarchy: "+last)
 def find(label,timeout=45,click=False):
     end=time.monotonic()+timeout
     while time.monotonic()<end:
@@ -45,11 +57,18 @@ def find_tab(label, direction):
     raise RuntimeError(f"Folder tab not visible: {label}")
 def start(): shell("am","start","-n",PKG+"/.MainActivity")
 def reconnect():
-    start()
-    find("Выбрать папку",click=True)
-    find("Use this folder",click=True)
-    find("Allow",click=True)
-    find(TITLE,timeout=60)
+    start();time.sleep(2)
+    for attempt in range(5):
+        try:
+            find("Выбрать папку",timeout=8,click=True)
+            find("Use this folder",timeout=12,click=True)
+            find("Allow",timeout=20,click=True)
+            find(TITLE,timeout=60)
+            return
+        except RuntimeError as e:
+            print("Folder picker retry:",attempt+1,str(e)[:150],flush=True)
+            time.sleep(2)
+    raise RuntimeError("Could not reconnect the shared folder")
 def verify_catalog():
     a=json.loads(shell("cat",FOLDER+"/catalog-a.json"))
     try:b=json.loads(shell("cat",FOLDER+"/catalog-b.json"))
@@ -69,23 +88,13 @@ with tempfile.TemporaryDirectory() as tmp:
     shell("mkdir","-p",FOLDER)
     adb("push",str(video),FOLDER+"/"+video.name)
     adb("push",str(index),FOLDER+"/catalog-a.json")
+    shell("wm","size","480x960");time.sleep(1)
     adb("install","release/MellMemes-debug.apk")
     reconnect()
     find("⋯",click=True);find("Вид каталога",click=True);find("Крупные обложки",click=True)
     find(TITLE,timeout=20);verify_catalog()
-    # In-place reinstall: same signing certificate; persisted access remains.
-    adb("install","-r","release/MellMemes-debug.apk");start();find(TITLE);verify_catalog()
-    # Real uninstall, check shared bytes, then fresh installation and folder re-grant.
-    adb("uninstall",PKG);verify_catalog()
-    adb("install","release/MellMemes-debug.apk");reconnect();verify_catalog()
-    print("PASS: MP4 bytes, folder, title, favourite and layout survived update and full uninstall/reinstall.",flush=True)
-    find_tab(GROUP,"right");find(TITLE)
-    find_tab("Избранное","left");find(TITLE)
-    print("PASS: folder and favourites tabs show the restored title.")
-
     # Export an actual split and trim from the editor, then inspect output MP4 tracks.
-    shell("wm","size","480x960");time.sleep(2)
-    find_tab("Все","left");find(TITLE,click=True);find("Редактор",click=True)
+    find(TITLE,click=True);find("Редактор",click=True)
     def seek_fraction(fraction):
         for _ in range(20):
             n=find("Позиция разреза")
@@ -125,3 +134,13 @@ with tempfile.TemporaryDirectory() as tmp:
     seek_fraction(.75);find("Конец = позиция",click=True)
     find("Сохранить фрагмент",click=True);check_export([" — фрагмент"])
     print("PASS: trim exported a playable audio/video fragment, original unchanged.",flush=True)
+    # In-place reinstall: same signing certificate; persisted access remains.
+    adb("install","-r","release/MellMemes-debug.apk");start();find(TITLE);verify_catalog()
+    # Real uninstall, check shared bytes, then fresh installation and folder re-grant.
+    adb("uninstall",PKG);verify_catalog()
+    adb("install","release/MellMemes-debug.apk");reconnect();verify_catalog()
+    print("PASS: MP4 bytes, folder, title, favourite and layout survived update and full uninstall/reinstall.",flush=True)
+    find_tab(GROUP,"right");find(TITLE)
+    find_tab("Избранное","left");find(TITLE)
+    print("PASS: folder and favourites tabs show the restored title.")
+
