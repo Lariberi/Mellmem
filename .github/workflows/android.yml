@@ -21,7 +21,20 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Prepare optional stable signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.MELL_ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            umask 077
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/mell-release.jks"
+            echo "MELL_KEYSTORE_PATH=$RUNNER_TEMP/mell-release.jks" >> "$GITHUB_ENV"
+          fi
       - name: Assemble and lint APK
+        env:
+          MELL_KEYSTORE_PASSWORD: ${{ secrets.MELL_ANDROID_KEYSTORE_PASSWORD }}
+          MELL_KEY_ALIAS: ${{ secrets.MELL_ANDROID_KEY_ALIAS }}
+          MELL_KEY_PASSWORD: ${{ secrets.MELL_ANDROID_KEY_PASSWORD }}
         run: |
           gradle --no-daemon :app:assembleDebug :app:lintDebug || {
             find app/build -name "lint-results-debug.txt" -print -exec cat {} \;
@@ -31,9 +44,36 @@ jobs:
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk MellMemes-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose MellMemes-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging MellMemes-debug.apk | head -10
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging MellMemes-debug.apk
+          sha256sum MellMemes-debug.apk
       - uses: actions/upload-artifact@v4
         with:
           name: MellMemes-APK
           path: MellMemes-debug.apk
           retention-days: 30
+  release:
+    needs: apk
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: MellMemes-APK
+          path: release
+      - name: Publish new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)"
+          test -n "$VERSION"
+          TAG="v$VERSION"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; not overwriting signed APK."
+          else
+            gh release create "$TAG" release/MellMemes-debug.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Mell Memes $TAG" --notes "Android 8.1+. Four catalog views, persistent collection folder. After reinstall choose the same folder. Signed test APK; no included videos." --latest
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets --jq '{url: .url, assets: [.assets[] | {name, size, url}]}'

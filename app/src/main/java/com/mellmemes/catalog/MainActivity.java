@@ -27,13 +27,13 @@ import java.util.concurrent.*;
 public class MainActivity extends Activity {
     static final int BG=0xff11131b, PANEL=0xff1d202b, MUTED=0xffa4acbf, WHITE=0xfff3f5fa, ACCENT=0xffc5f36d;
     static final String NONE="Без папки", ALL="Все", FAVORITES="Избранное", OFFLINE="Офлайн";
-    static final int PICK_VIDEO=101, PICK_CATALOG=102;
+    static final int PICK_VIDEO=101, PICK_CATALOG=102, PICK_VAULT=103;
     static final long MAX_VIDEO=80L*1024*1024, MAX_CATALOG=2L*1024*1024;
     final ArrayList<Clip> clips=new ArrayList<>(), filtered=new ArrayList<>();
     final LinkedHashSet<String> folders=new LinkedHashSet<>();
     final ExecutorService worker=Executors.newSingleThreadExecutor();
     final ExecutorService thumbs=Executors.newFixedThreadPool(2);
-    final LruCache<String,Bitmap> images=new LruCache<String,Bitmap>(4*1024*1024){
+    final LruCache<String,Bitmap> images=new LruCache<String,Bitmap>(16*1024*1024){
         @Override protected int sizeOf(String k,Bitmap b){return b.getByteCount();}
     };
     final Set<String> thumbnailPending=Collections.synchronizedSet(new HashSet<>());
@@ -49,14 +49,83 @@ public class MainActivity extends Activity {
     boolean busy, destroyed;
     volatile boolean cancelled;
     String importFolder=NONE;
+    Vault vault;
+    long revision=0;
+    int displayMode=0;
+    static final String[] DISPLAY_MODES={"Обычный список","Крупные обложки","Акцент на названии","Компактный список"};
+    final Map<String,String> knownHashes=new ConcurrentHashMap<>();
+    String videoName(Clip c){return c.id+".mp4";}
+    Uri videoUri(Clip c){Vault.Entry e=vault==null?null:vault.get(videoName(c)); return e==null?Uri.fromFile(file(c)):e.uri;}
+    long videoSize(Clip c){Vault.Entry e=vault==null?null:vault.get(videoName(c));return e==null?file(c).length():e.size;}
+    void rebuildHashes(){knownHashes.clear();for(Clip c:clips)if(downloaded(c)&&!c.sha256.isEmpty())knownHashes.put(c.sha256,c.id);}
+    boolean storageReady(){if(vault!=null)return true;chooseVault();return false;}
+    void chooseVault(){
+        if(vault!=null){toast("Постоянная папка уже подключена");return;}
+        new AlertDialog.Builder(this).setTitle("Папка коллекции").setMessage("Создайте или выберите обычную папку MellMemes во внутренней памяти телефона (например, Documents/MellMemes). Не выбирайте папку Android/data. После удаления приложения файлы и каталог останутся. При переустановке выберите ту же папку.")
+            .setPositiveButton("Выбрать папку",(d,w)->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);try{startActivityForResult(i,PICK_VAULT);}catch(Exception e){toast("Не удалось открыть выбор папки");}})
+            .setNegativeButton("Позже",null).show();
+    }
+    void restoreVault(Uri uri){
+        final ArrayList<Clip> legacy=new ArrayList<>(clips);
+        final ArrayList<String> legacyFolders=new ArrayList<>(folders);
+        runTask("Подключение и восстановление",()->{
+            Vault next=new Vault(this,uri);JSONObject existing=next.bestIndex();
+            if(existing==null&&(next.get("catalog-a.json")!=null||next.get("catalog-b.json")!=null))throw new IOException("Каталог повреждён; данные не изменены");
+            LinkedHashMap<String,Clip> merged=new LinkedHashMap<>();
+            LinkedHashSet<String> fs=new LinkedHashSet<>(legacyFolders);
+            int mode=displayMode;long rev=revision;
+            if(existing!=null){
+                JSONArray a=existing.getJSONArray("clips");for(int i=0;i<a.length();i++){Clip c=Clip.fromStorage(a.getJSONObject(i));merged.put(c.id,c);fs.add(c.folder);}
+                JSONArray f=existing.optJSONArray("folders");if(f!=null)for(int i=0;i<f.length();i++)fs.add(f.getString(i));
+                mode=existing.optInt("displayMode",mode);rev=Math.max(rev,existing.getLong("revision"));
+            }
+            for(Clip c:legacy){
+                if(cancelled)throw new InterruptedIOException("Отменено");
+                if(file(c).isFile()){
+                    String hash=hashFile(file(c));Vault.Entry e=next.get(videoName(c));
+                    if(e==null)try(InputStream in=new FileInputStream(file(c))){next.write(videoName(c),"video/mp4",in,MAX_VIDEO);}
+                    e=next.get(videoName(c));if(e==null||!hash.equals(hashUri(e.uri)))throw new IOException("Не удалось проверить перенос "+c.title);
+                    c.sha256=hash;
+                }
+                Clip saved=merged.get(c.id);
+                if(saved==null||existing==null||revision>=existing.getLong("revision"))merged.put(c.id,c);
+                else if(saved.sha256.isEmpty())saved.sha256=c.sha256;
+                fs.add(c.folder);
+            }
+            JSONObject j=catalogJson(new ArrayList<>(merged.values()),fs,mode,rev+1);
+            next.saveIndex(j);
+            return new Object[]{next,j};
+        },r->{
+            vault=(Vault)r[0];JSONObject j=(JSONObject)r[1];
+            try{applyCatalog(j);getPreferences(MODE_PRIVATE).edit().putString("vault",uri.toString()).apply();saveLocal(j);
+                for(Clip c:legacy)if(vault.get(videoName(c))!=null&&file(c).isFile())file(c).delete();
+                rebuildHashes();refresh();toast("Коллекция восстановлена: "+clips.size()+" видео");}
+            catch(Exception e){toast("Не удалось восстановить каталог");}
+        });
+    }
+    static String hashStream(InputStream in)throws Exception{
+        if(in==null)throw new IOException("Файл недоступен");
+        java.security.MessageDigest md=java.security.MessageDigest.getInstance("SHA-256");byte[] b=new byte[32768];int n;while((n=in.read(b))!=-1)md.update(b,0,n);
+        StringBuilder out=new StringBuilder();for(byte x:md.digest())out.append(String.format(Locale.ROOT,"%02x",x&255));return out.toString();
+    }
+    String hashFile(File f)throws Exception{try(InputStream in=new FileInputStream(f)){return hashStream(in);}}
+    String hashUri(Uri u)throws Exception{try(InputStream in=getContentResolver().openInputStream(u)){return hashStream(in);}}
+
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
         directory=new File(getFilesDir(),"clips"); directory.mkdirs();
         index=new AtomicFile(new File(getFilesDir(),"catalog.json"));
         folders.add(NONE); load();
+        String savedTree=getPreferences(MODE_PRIVATE).getString("vault","");
+        if(!savedTree.isEmpty())try{
+            vault=new Vault(this,Uri.parse(savedTree));JSONObject j=vault.bestIndex();
+            if(j==null)throw new IOException("Каталог недоступен");
+            if(j.getLong("revision")>=revision)applyCatalog(j);else vault.saveIndex(catalogJson(clips,folders,displayMode,revision));
+        }catch(Exception e){vault=null;}
+        rebuildHashes();
         File[] tmp=directory.listFiles((d,n)->n.endsWith(".part"));
         if(tmp!=null) for(File f:tmp) f.delete();
-        build(); refresh();
+        build(); refresh();if(vault==null)new Handler(Looper.getMainLooper()).post(this::chooseVault);
     }
     int dp(float x){return Math.round(x*getResources().getDisplayMetrics().density);}
     GradientDrawable bg(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
@@ -104,29 +173,41 @@ public class MainActivity extends Activity {
         root.setFocusableInTouchMode(true);setContentView(root);root.requestFocus();
     }
     File file(Clip c){return new File(directory,c.id+".mp4");}
-    boolean downloaded(Clip c){return file(c).isFile();}
+    boolean downloaded(Clip c){return vault!=null&&vault.get(videoName(c))!=null||file(c).isFile();}
+    void applyCatalog(JSONObject j)throws Exception{
+        ArrayList<Clip> items=new ArrayList<>();LinkedHashSet<String> fs=new LinkedHashSet<>();fs.add(NONE);
+        JSONArray f=j.optJSONArray("folders");if(f!=null)for(int i=0;i<f.length();i++)fs.add(f.getString(i));
+        JSONArray a=j.getJSONArray("clips");for(int i=0;i<a.length();i++){Clip c=Clip.fromStorage(a.getJSONObject(i));items.add(c);fs.add(c.folder);}
+        clips.clear();clips.addAll(items);folders.clear();folders.addAll(fs);
+        revision=j.optLong("revision",0);displayMode=Math.max(0,Math.min(DISPLAY_MODES.length-1,j.optInt("displayMode",0)));
+    }
+    JSONObject catalogJson(ArrayList<Clip> items,Collection<String> fs,int mode,long rev)throws Exception{
+        JSONArray a=new JSONArray();for(Clip c:items)a.put(c.toJson());
+        return new JSONObject().put("folders",new JSONArray(fs)).put("clips",a).put("revision",rev).put("displayMode",mode);
+    }
     void load(){
         if(!index.getBaseFile().exists() && !new File(index.getBaseFile()+".bak").exists())return;
-        try(InputStream in=index.openRead()){
-            JSONObject j=new JSONObject(read(in,MAX_CATALOG));
-            JSONArray f=j.optJSONArray("folders");if(f!=null)for(int i=0;i<f.length();i++)folders.add(f.getString(i));
-            JSONArray a=j.getJSONArray("clips");for(int i=0;i<a.length();i++){Clip c=Clip.fromStorage(a.getJSONObject(i));clips.add(c);folders.add(c.folder);}
-        }catch(Exception e){toast("Не удалось прочитать каталог");}
+        try(InputStream in=index.openRead()){applyCatalog(new JSONObject(read(in,MAX_CATALOG)));}
+        catch(Exception e){toast("Не удалось прочитать каталог");}
+    }
+    void saveLocal(JSONObject j)throws Exception{
+        FileOutputStream out=null;try{out=index.startWrite();out.write(j.toString().getBytes(StandardCharsets.UTF_8));index.finishWrite(out);}
+        catch(Exception e){if(out!=null)index.failWrite(out);throw e;}
     }
     void save(){
-        FileOutputStream out=null;
         try{
-            JSONArray a=new JSONArray();for(Clip c:clips)a.put(c.toJson());
-            JSONObject j=new JSONObject().put("folders",new JSONArray(folders)).put("clips",a);
-            out=index.startWrite();out.write(j.toString().getBytes(StandardCharsets.UTF_8));index.finishWrite(out);
-        }catch(Exception e){if(out!=null)index.failWrite(out);toast("Не удалось сохранить каталог");}
+            JSONObject j=catalogJson(clips,folders,displayMode,revision+1);
+            saveLocal(j);revision++;
+            if(vault!=null)vault.saveIndex(j);
+            else toast("Подключите постоянную папку для сохранения после переустановки");
+        }catch(Exception e){toast("Не удалось сохранить постоянный каталог: "+clean(e.getMessage(),100,"ошибка"));}
     }
     void refresh(){
         tabs.removeAllViews();
         ArrayList<String> t=new ArrayList<>(Arrays.asList(ALL,FAVORITES,OFFLINE));t.addAll(folders);
         for(String s:t){TextView chip=button(s,s.equals(current),()->{current=s;refresh();});LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.setMargins(0,0,dp(8),0);tabs.addView(chip,p);}
-        long bytes=0;int local=0;for(Clip c:clips)if(downloaded(c)){local++;bytes+=file(c).length();}
-        summary.setText(clips.size()+" видео  ·  "+local+" офлайн  ·  "+formatBytes(bytes));filter();
+        long bytes=0;int local=0;for(Clip c:clips)if(downloaded(c)){local++;bytes+=videoSize(c);}
+        summary.setText(clips.size()+" видео  ·  "+local+" офлайн  ·  "+formatBytes(bytes)+(vault==null?"  ·  Папка не подключена":""));filter();
     }
     void filter(){
         if(adapter==null)return;filtered.clear();
@@ -149,7 +230,7 @@ public class MainActivity extends Activity {
             String name=e.getText().toString().trim();if(name.isEmpty()||name.length()>50||Arrays.asList(ALL,OFFLINE,FAVORITES).contains(name)){toast("Введите другое название");return;}
             if(!folders.add(name)){toast("Такая папка уже есть");return;}current=name;save();refresh();
         }).setNegativeButton("Отмена",null).show();}
-    void addMenu(){if(!ready())return;
+    void addMenu(){if(!ready()||!storageReady())return;
         String[] options={"Видео с телефона (можно несколько)","Видео по прямой HTTPS-ссылке","JSON-каталог по ссылке","JSON-каталог из файла","Найти видеомемы в браузере"};
         new AlertDialog.Builder(this).setTitle("Добавить видео").setItems(options,(dialog,i)->{
             if(i==0){importFolder=suggestedFolder();pick("video/mp4",PICK_VIDEO,true);}
@@ -159,9 +240,10 @@ public class MainActivity extends Activity {
             else {try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://mem.video/poisk?q=%D0%BC%D0%B5%D0%BB%D0%BB%D1%81%D1%82%D1%80%D0%BE%D0%B9")));}catch(Exception e){toast("Не удалось открыть браузер");}}
         }).show();}
     void settingsMenu(){if(!ready())return;
-        ArrayList<String> actions=new ArrayList<>(Arrays.asList("Управление папками","Справка"));
+        ArrayList<String> actions=new ArrayList<>(Arrays.asList("Вид каталога","Постоянная папка","Управление папками","Справка"));
         new AlertDialog.Builder(this).setTitle("Настройки").setItems(actions.toArray(new String[0]),(d,n)->{
-            if(n==0)manageFolders();else new AlertDialog.Builder(this).setTitle("Как работает каталог").setMessage("Добавьте свои MP4 с аудио или каталог прямых ссылок на разрешённые к скачиванию видео. Ролики скачиваются только на телефон и доступны без интернета. Удаление приложения удаляет внутреннюю коллекцию.").setPositiveButton("Понятно",null).show();
+            if(n==0)new AlertDialog.Builder(this).setTitle("Отображение видео").setSingleChoiceItems(DISPLAY_MODES,displayMode,(dd,which)->{displayMode=which;save();filter();dd.dismiss();}).setNegativeButton("Отмена",null).show();
+            else if(n==1)chooseVault();else if(n==2)manageFolders();else new AlertDialog.Builder(this).setTitle("Как работает каталог").setMessage("Добавьте свои MP4 с аудио или каталог прямых ссылок на разрешённые к скачиванию видео. Ролики скачиваются только на телефон и доступны без интернета. После удаления приложения выберите ту же постоянную папку, чтобы восстановить видео и разделы.").setPositiveButton("Понятно",null).show();
         }).show();
     }
     void manageFolders(){ArrayList<String> f=new ArrayList<>(folders);f.remove(NONE);if(f.isEmpty()){toast("Сначала создайте папку");return;}
@@ -173,10 +255,13 @@ public class MainActivity extends Activity {
         try{startActivityForResult(i,request);}catch(Exception e){toast("Не удалось открыть файлы");}}
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||!ready())return;
+        if(request==PICK_VAULT&&data.getData()!=null){
+            Uri uri=data.getData();try{getContentResolver().takePersistableUriPermission(uri,data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));restoreVault(uri);}catch(Exception e){toast("Не удалось получить доступ к папке");}return;
+        }
         if(request==PICK_CATALOG&&data.getData()!=null){Uri u=data.getData();runTask("Импорт каталога",()->{try(InputStream in=getContentResolver().openInputStream(u)){return parseCatalog(read(in,MAX_CATALOG));}},this::mergeCatalog);return;}
         if(request==PICK_VIDEO){ArrayList<Uri> uris=new ArrayList<>();if(data.getClipData()!=null)for(int i=0;i<data.getClipData().getItemCount();i++)uris.add(data.getClipData().getItemAt(i).getUri());else if(data.getData()!=null)uris.add(data.getData());
             if(uris.isEmpty())return;String dest=importFolder;
-            runTask("Импорт видео",()->{ArrayList<Clip> added=new ArrayList<>();int fails=0;for(Uri u:uris){if(cancelled)break;Clip c=Clip.create(displayName(u),dest,"");try(InputStream in=getContentResolver().openInputStream(u)){store(in,c);added.add(c);}catch(Exception ex){fails++;}showProgress(added.size()+fails,uris.size());}return new ImportResult(added,fails);},r->{clips.addAll(r.clips);save();refresh();toast("Добавлено: "+r.clips.size()+"; пропущено: "+r.fails);});
+            runTask("Импорт видео",()->{ArrayList<Clip> added=new ArrayList<>();int fails=0;for(Uri u:uris){if(cancelled)break;Clip c=Clip.create(displayName(u),dest,"");try(InputStream in=getContentResolver().openInputStream(u)){store(in,c);added.add(c);runOnUiThread(()->{if(!destroyed){clips.add(c);save();refresh();}});}catch(Exception ex){fails++;}showProgress(added.size()+fails,uris.size());}return new ImportResult(added,fails);},r->{refresh();toast("Добавлено: "+r.clips.size()+"; пропущено: "+r.fails);});
         }
     }
     String displayName(Uri u){try(Cursor c=getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()){String n=c.getString(0);if(n!=null)return clean(n.replaceFirst("(?i)\\.mp4$",""),150,"Видео");}}catch(Exception ignored){}return "Видео";}
@@ -211,9 +296,17 @@ public class MainActivity extends Activity {
     }
     void mergeCatalog(ArrayList<Clip> result){HashSet<String> used=new HashSet<>();for(Clip c:clips)used.add(c.url);int n=0;for(Clip c:result)if(used.add(c.url)){clips.add(c);folders.add(c.folder);n++;}save();refresh();toast("Добавлено: "+n+"; повторов: "+(result.size()-n));}
     void store(InputStream in,Clip c)throws Exception{
-        File part=new File(directory,c.id+".part"),target=file(c);try{
+        File part=new File(directory,c.id+".part");try{
             if(in==null)throw new IOException("Файл недоступен");try(FileOutputStream out=new FileOutputStream(part)){copy(in,out,MAX_VIDEO,this);out.getFD().sync();}
-            validate(part);if(!part.renameTo(target))throw new IOException("Ошибка сохранения");
+            validate(part);
+            if(vault==null)throw new IOException("Подключите постоянную папку");
+            String hash=hashFile(part),other=knownHashes.get(hash);
+            if(other!=null&&!other.equals(c.id))throw new IOException("Такое видео уже есть в коллекции");
+            try(InputStream copied=new FileInputStream(part)){
+                vault.write(videoName(c),"video/mp4",copied,MAX_VIDEO);
+            }
+            Vault.Entry e=vault.get(videoName(c));if(e==null||!hash.equals(hashUri(e.uri))){vault.remove(videoName(c));throw new IOException("Ошибка проверки сохранённого видео");}
+            c.sha256=hash;knownHashes.put(hash,c.id);
         }finally{part.delete();}
     }
     static void validate(File f)throws Exception{
@@ -223,9 +316,9 @@ public class MainActivity extends Activity {
         if(!video||!audio)throw new IOException("Видео должно содержать видео- и аудиодорожку");
     }
     void fetch(Clip c)throws Exception{HttpURLConnection conn=connect(c.url);try(InputStream in=conn.getInputStream()){store(in,c);}finally{conn.disconnect();}}
-    void downloadOne(Clip c){if(!ready()||downloaded(c))return;
+    void downloadOne(Clip c){if(!ready()||downloaded(c)||!storageReady())return;
         new AlertDialog.Builder(this).setTitle("Скачать на телефон?").setMessage("Подтвердите, что у вас есть право скачивать это видео.").setPositiveButton("Скачать",(d,w)->runTask("Загрузка видео",()->{fetch(c);return c;},v->{refresh();play(c);})).setNegativeButton("Отмена",null).show();}
-    void downloadAll(){if(!ready())return;ArrayList<Clip> pending=new ArrayList<>();for(Clip c:clips)if(!downloaded(c)&&https(c.url))pending.add(c);if(pending.isEmpty()){toast("Нет новых видео для загрузки");return;}
+    void downloadAll(){if(!ready()||!storageReady())return;ArrayList<Clip> pending=new ArrayList<>();for(Clip c:clips)if(!downloaded(c)&&https(c.url))pending.add(c);if(pending.isEmpty()){toast("Нет новых видео для загрузки");return;}
         new AlertDialog.Builder(this).setTitle("Скачать "+pending.size()+" видео?").setMessage("Видео будут храниться только на телефоне. Подтвердите право скачивать все выбранные ролики. Рекомендуется Wi-Fi.").setPositiveButton("Скачать",(d,w)->runTask("Скачивание коллекции",()->{
             int ok=0,bad=0;for(Clip c:pending){if(cancelled)break;try{fetch(c);ok++;}catch(Exception e){bad++;}showProgress(ok+bad,pending.size());}return new int[]{ok,bad};},r->{refresh();toast("Загружено: "+r[0]+"; не удалось: "+r[1]+(cancelled?" (отменено)":""));})).setNegativeButton("Отмена",null).show();}
     void openClip(Clip c){if(!ready())return;if(downloaded(c)){play(c);return;}if(https(c.url)){new AlertDialog.Builder(this).setTitle(c.title).setMessage("Видео ещё не скачано. После загрузки его можно смотреть офлайн.").setPositiveButton("Скачать",(d,w)->downloadOne(c)).setNeutralButton("Управление",(d,w)->manage(c)).setNegativeButton("Отмена",null).show();}else manage(c);}
@@ -233,18 +326,18 @@ public class MainActivity extends Activity {
         Dialog dlg=new Dialog(this);LinearLayout root=column();root.setBackgroundColor(BG);root.setPadding(dp(12),dp(10),dp(12),dp(14));
         LinearLayout top=row();TextView title=bold(c.title,18,WHITE);top.addView(title,new LinearLayout.LayoutParams(0,-2,1));top.addView(button("✕",false,dlg::dismiss));root.addView(top);gap(root,12);
         VideoView video=new VideoView(this);FrameLayout frame=new FrameLayout(this);frame.setBackgroundColor(0xff000000);frame.addView(video,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));root.addView(frame,new LinearLayout.LayoutParams(-1,0,1));
-        MediaController controls=new MediaController(this);controls.setAnchorView(video);video.setMediaController(controls);video.setVideoURI(Uri.fromFile(file(c)));
+        MediaController controls=new MediaController(this);controls.setAnchorView(video);video.setMediaController(controls);video.setVideoURI(videoUri(c));
         video.setOnPreparedListener(mp->{video.start();});video.setOnErrorListener((mp,what,extra)->{toast("Не удалось воспроизвести файл");return true;});
         gap(root,12);LinearLayout b=row();addWeighted(b,button("Поделиться",true,()->share(c)));addWeighted(b,button(c.favorite?"★ Избранное":"☆ Избранное",false,()->{c.favorite=!c.favorite;save();refresh();dlg.dismiss();}));b.addView(button("⋯",false,()->{dlg.dismiss();manage(c);}));root.addView(b);
         dlg.setContentView(root);dlg.setOnDismissListener(x->video.stopPlayback());dlg.show();if(dlg.getWindow()!=null){dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dlg.getWindow().setLayout(-1,Math.min(getResources().getDisplayMetrics().heightPixels-dp(60),dp(570)));}
     }
-    void share(Clip c){Uri uri=Uri.parse("content://com.mellmemes.catalog.clips/"+c.id+".mp4");Intent i=new Intent(Intent.ACTION_SEND).setType("video/mp4").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);i.setClipData(ClipData.newRawUri("Видео",uri));try{startActivity(Intent.createChooser(i,"Поделиться мемом"));}catch(Exception ex){toast("Поделиться не удалось");}}
-    void manage(Clip c){if(!ready())return;ArrayList<String> opts=new ArrayList<>(Arrays.asList("Переместить в папку","Переименовать",c.favorite?"Убрать из избранного":"В избранное"));if(downloaded(c)&&https(c.url))opts.add("Удалить офлайн-копию");opts.add("Удалить из каталога");
+    void share(Clip c){Uri uri=vault!=null&&vault.get(videoName(c))!=null?videoUri(c):Uri.parse("content://com.mellmemes.catalog.clips/"+c.id+".mp4");Intent i=new Intent(Intent.ACTION_SEND).setType("video/mp4").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);i.setClipData(ClipData.newRawUri("Видео",uri));try{startActivity(Intent.createChooser(i,"Поделиться мемом"));}catch(Exception ex){toast("Поделиться не удалось");}}
+    void manage(Clip c){if(!ready()||!storageReady())return;ArrayList<String> opts=new ArrayList<>(Arrays.asList("Переместить в папку","Переименовать",c.favorite?"Убрать из избранного":"В избранное"));if(downloaded(c)&&https(c.url))opts.add("Удалить офлайн-копию");opts.add("Удалить из каталога");
         new AlertDialog.Builder(this).setTitle(c.title).setItems(opts.toArray(new String[0]),(d,n)->{String a=opts.get(n);
             if(n==0){String[] f=folders.toArray(new String[0]);new AlertDialog.Builder(this).setTitle("Выберите папку").setItems(f,(dd,i)->{c.folder=f[i];save();refresh();}).setNegativeButton("Отмена",null).show();}
             else if(n==1){EditText e=field("Название");e.setText(c.title);new AlertDialog.Builder(this).setTitle("Переименовать").setView(e).setPositiveButton("Сохранить",(dd,w)->{c.title=clean(e.getText().toString(),150,c.title);save();refresh();}).setNegativeButton("Отмена",null).show();}
             else if(n==2){c.favorite=!c.favorite;save();refresh();}
-            else {boolean only=a.equals("Удалить офлайн-копию");new AlertDialog.Builder(this).setTitle(a+"?").setMessage(only?"Ссылку можно будет скачать повторно.":"Внутренняя копия видео будет удалена.").setPositiveButton("Удалить",(dd,w)->{File p=file(c);if(p.exists()&&!p.delete()){toast("Ошибка удаления");return;}images.remove(c.id);thumbnailFailed.remove(c.id);if(!only)clips.remove(c);save();refresh();}).setNegativeButton("Отмена",null).show();}
+            else {boolean only=a.equals("Удалить офлайн-копию");new AlertDialog.Builder(this).setTitle(a+"?").setMessage(only?"Ссылку можно будет скачать повторно.":"Сохранённая копия видео будет удалена.").setPositiveButton("Удалить",(dd,w)->{File p=file(c);try{if(vault!=null&&!vault.remove(videoName(c)))throw new IOException("Ошибка удаления");if(p.exists()&&!p.delete())throw new IOException("Ошибка удаления");}catch(Exception e){toast("Ошибка удаления");return;}knownHashes.remove(c.sha256,c.id);c.sha256="";images.remove(c.id);thumbnailFailed.remove(c.id);if(!only)clips.remove(c);save();refresh();}).setNegativeButton("Отмена",null).show();}
         }).show();
     }
     static class ImportResult{final ArrayList<Clip> clips;final int fails;ImportResult(ArrayList<Clip> c,int f){clips=c;fails=f;}}
@@ -260,15 +353,18 @@ public class MainActivity extends Activity {
     class ClipAdapter extends BaseAdapter{
         public int getCount(){return filtered.size();}public Object getItem(int i){return filtered.get(i);}public long getItemId(int i){return i;}
         public View getView(int i,View unused,android.view.ViewGroup parent){
-            Clip c=filtered.get(i);LinearLayout line=row();line.setPadding(dp(8),dp(8),dp(4),dp(8));line.setBackground(bg(PANEL,12));
+            Clip c=filtered.get(i);LinearLayout line=displayMode==1?column():row();line.setPadding(dp(8),dp(8),dp(4),dp(8));line.setBackground(bg(PANEL,12));
             FrameLayout thumb=new FrameLayout(MainActivity.this);thumb.setBackground(bg(0xff323747,9));thumb.setClipToOutline(true);
             TextView mark=bold("▶",24,ACCENT);mark.setGravity(Gravity.CENTER);thumb.addView(mark,new FrameLayout.LayoutParams(-1,-1));
-            ImageView image=new ImageView(MainActivity.this);image.setScaleType(ImageView.ScaleType.CENTER_CROP);thumb.addView(image,new FrameLayout.LayoutParams(-1,-1));line.addView(thumb,new LinearLayout.LayoutParams(dp(96),dp(65)));
-            LinearLayout body=column();body.setPadding(dp(12),0,dp(4),0);TextView title=bold(c.title,16,WHITE);title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);body.addView(title);gap(body,4);
-            body.addView(label(c.folder+" · "+(downloaded(c)?formatBytes(file(c).length())+" · Офлайн":"Не скачано"),12,downloaded(c)?ACCENT:MUTED));line.addView(body,new LinearLayout.LayoutParams(0,-2,1));
-            TextView menu=bold(c.favorite?"★  ⋯":"⋯",19,c.favorite?ACCENT:MUTED);menu.setGravity(Gravity.CENTER);menu.setMinWidth(dp(46));menu.setMinHeight(dp(48));menu.setContentDescription("Управление "+c.title);menu.setOnClickListener(v->manage(c));line.addView(menu);
+            ImageView image=new ImageView(MainActivity.this);image.setScaleType(ImageView.ScaleType.CENTER_CROP);thumb.addView(image,new FrameLayout.LayoutParams(-1,-1));if(displayMode==1)line.addView(thumb,new LinearLayout.LayoutParams(-1,dp(210)));
+            else line.addView(thumb,new LinearLayout.LayoutParams(dp(displayMode==2?54:displayMode==3?64:96),dp(displayMode==2?48:displayMode==3?44:65)));
+            LinearLayout body=column();body.setPadding(dp(12),0,dp(4),0);TextView title=bold(c.title,displayMode==2?21:displayMode==1?18:displayMode==3?14:16,WHITE);title.setMaxLines(displayMode==2?3:2);title.setEllipsize(TextUtils.TruncateAt.END);body.addView(title);gap(body,4);
+            body.addView(label(c.folder+" · "+(downloaded(c)?formatBytes(videoSize(c))+" · Офлайн":"Не скачано"),12,downloaded(c)?ACCENT:MUTED));LinearLayout detail=displayMode==1?row():line;
+            if(displayMode==1){body.setPadding(dp(6),dp(10),dp(4),dp(6));line.addView(detail,new LinearLayout.LayoutParams(-1,-2));}
+            detail.addView(body,new LinearLayout.LayoutParams(0,-2,1));
+            TextView menu=bold(c.favorite?"★  ⋯":"⋯",19,c.favorite?ACCENT:MUTED);menu.setGravity(Gravity.CENTER);menu.setMinWidth(dp(46));menu.setMinHeight(dp(48));menu.setContentDescription("Управление "+c.title);menu.setOnClickListener(v->manage(c));detail.addView(menu);
             if(downloaded(c)){Bitmap b=images.get(c.id);if(b!=null)image.setImageBitmap(b);else if(!thumbnailFailed.contains(c.id)&&thumbnailPending.add(c.id)){thumbs.execute(()->{
-                MediaMetadataRetriever m=new MediaMetadataRetriever();Bitmap bitmap=null;try{m.setDataSource(file(c).getAbsolutePath());bitmap=m.getScaledFrameAtTime(0,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,192,128);}catch(Exception ignored){}finally{try{m.release();}catch(Exception ignored){}}
+                MediaMetadataRetriever m=new MediaMetadataRetriever();Bitmap bitmap=null;try{m.setDataSource(MainActivity.this,videoUri(c));bitmap=m.getScaledFrameAtTime(0,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,512,288);}catch(Exception ignored){}finally{try{m.release();}catch(Exception ignored){}}
                 if(bitmap!=null){images.put(c.id,bitmap);thumbnailPending.remove(c.id);runOnUiThread(()->{if(!destroyed)adapter.notifyDataSetChanged();});}else{thumbnailFailed.add(c.id);thumbnailPending.remove(c.id);}
             });}}
             // Explicit click on each row guarantees playback even with child actions.
